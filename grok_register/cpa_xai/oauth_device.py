@@ -44,12 +44,36 @@ def _opener(proxy: str | None = None) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers) if handlers else urllib.request.build_opener()
 
 
+# 网络层瞬时错误重试次数（不含 HTTPError——那是正常业务响应）。
+# 经 Resin 动态代理时，个别出口节点会握手超时 / SSL EOF（实测约 1/6 概率）。
+# Resin 池里大量节点处于熔断，sticky 同 uuid 会锁死同一节点：若该节点坏，
+# 死磕它重试无用。所以重试时轮换 node.<uuid>（换一个出口节点），而非重试同节点。
+_NET_RETRIES = 4
+_RETRY_BACKOFF = 1.2  # 秒，线性退避基数
+
+import re as _re
+import uuid as _uuid
+
+# 匹配 Resin sticky 代理用户名里的 node.<32位hex> 段
+_RESIN_NODE = _re.compile(r"(node\.)[0-9a-fA-F]{32}")
+
+
+def _rotate_resin_node(proxy: str | None) -> str | None:
+    """把 Resin 代理串里的 node.<uuid> 换成新随机 uuid（换出口节点）。
+    非 Resin 格式则原样返回——重试仍是同一代理，至少不比原来差。"""
+    if not proxy:
+        return proxy
+    new_id = _uuid.uuid4().hex
+    return _RESIN_NODE.sub(lambda m: m.group(1) + new_id, proxy)
+
+
 def _post_form(
     url: str,
     form: dict[str, str],
     timeout: float = 30.0,
     *,
     proxy: str | None = None,
+    log: LogFn | None = None,
 ) -> tuple[int, dict[str, Any] | str]:
     data = urllib.parse.urlencode(form).encode("utf-8")
     req = urllib.request.Request(
@@ -62,21 +86,36 @@ def _post_form(
             "User-Agent": "grok-reg-cpa-xai-minter/1.0",
         },
     )
-    opener = _opener(proxy)
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            status = getattr(resp, "status", 200) or 200
-            try:
-                return int(status), json.loads(body)
-            except json.JSONDecodeError:
-                return int(status), body
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
+    log = log or _noop_log
+    last_exc: Exception | None = None
+    cur_proxy = proxy  # 每次网络失败后轮换出口节点，避免死磕同一坏节点
+    for attempt in range(1, _NET_RETRIES + 1):
+        opener = _opener(cur_proxy)
         try:
-            return int(e.code), json.loads(body)
-        except json.JSONDecodeError:
-            return int(e.code), body
+            with opener.open(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                status = getattr(resp, "status", 200) or 200
+                try:
+                    return int(status), json.loads(body)
+                except json.JSONDecodeError:
+                    return int(status), body
+        except urllib.error.HTTPError as e:
+            # 4xx/5xx 是服务端明确响应（含 authorization_pending 等），照常返回，不重试。
+            body = e.read().decode("utf-8", errors="replace")
+            try:
+                return int(e.code), json.loads(body)
+            except json.JSONDecodeError:
+                return int(e.code), body
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            # 网络层瞬时错误（握手超时 / SSL EOF / 连接重置 / 代理抖动）：换节点重试。
+            last_exc = e
+            if attempt < _NET_RETRIES:
+                wait = _RETRY_BACKOFF * attempt
+                cur_proxy = _rotate_resin_node(cur_proxy)  # 换一个 Resin 出口节点
+                log(f"oauth {url.rsplit('/', 1)[-1]} 网络抖动，第 {attempt}/{_NET_RETRIES} 次换节点重试（{wait:.0f}s 后）: {str(e)[:80]}")
+                time.sleep(wait)
+                continue
+            raise OAuthDeviceError(f"网络请求连续 {_NET_RETRIES} 次失败: {e}") from last_exc
 
 
 @dataclass
@@ -110,12 +149,14 @@ def request_device_code(
     scope: str = SCOPE,
     timeout: float = 30.0,
     proxy: str | None = None,
+    log: LogFn | None = None,
 ) -> DeviceCodeSession:
     status, body = _post_form(
         DEVICE_CODE_URL,
         {"client_id": client_id, "scope": scope},
         timeout=timeout,
         proxy=proxy,
+        log=log,
     )
     if status != 200 or not isinstance(body, dict):
         raise OAuthDeviceError(f"device code request failed HTTP {status}: {body!r}")
@@ -167,6 +208,7 @@ def poll_device_token(
             },
             timeout=timeout,
             proxy=proxy,
+            log=log,
         )
         if status == 200 and isinstance(body, dict) and body.get("access_token"):
             access = str(body["access_token"]).strip()

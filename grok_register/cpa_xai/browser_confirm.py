@@ -144,21 +144,36 @@ def _build_mint_browser_options(
             pass
         log(f"headed browser DISPLAY={os.environ.get('DISPLAY', '')!r}")
 
-    for cand in (
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-    ):
-        if os.path.isfile(cand):
-            try:
-                opts.set_browser_path(cand)
-                log(f"browser path={cand}")
-            except Exception:
-                pass
-            break
+    # 优先沿用 DrissionPage 全局配置（ini）里的浏览器路径——注册浏览器用的
+    # 正是它（如 chromex.exe，支持 Manifest V2）。标准 Chrome 稳定版已禁用 MV2
+    # 扩展，若 mint 强行指向它，代理认证扩展会被禁 → 代理不生效 → 设备授权页
+    # 连接重置 → OAuth 一直 pending 直到超时。所以只有当 ini 路径无效时才回退候选。
+    # 注意：ini 里常配成 'chrome' 这种名字（靠 PATH / 注册表解析，在本机会解析到
+    # 支持 MV2 的 chromex.exe，正是注册浏览器用的那个）。只要 ini 配了非空值就
+    # 信任 DrissionPage 自己解析，不覆盖；只有 ini 为空时才回退到候选绝对路径。
+    ini_path = ""
+    try:
+        ini_path = str(getattr(opts, "browser_path", "") or "").strip()
+    except Exception:
+        ini_path = ""
+    if ini_path and ini_path.lower() not in ("chrome.exe",):
+        log(f"browser path (ini)={ini_path}")
+    else:
+        for cand in (
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+        ):
+            if os.path.isfile(cand):
+                try:
+                    opts.set_browser_path(cand)
+                    log(f"browser path={cand}")
+                except Exception:
+                    pass
+                break
     # auto_port last — set_user_data_path / set_browser_path may clear it
     try:
         opts.auto_port()
@@ -185,11 +200,32 @@ def create_standalone_page(
 
     proxy = resolve_proxy(proxy)
     chrome_proxy = proxy_for_chromium(proxy)
+    # 判断代理是否带账号密码：带认证时 Chromium 的 --proxy-server 无法传认证，
+    # 必须走扩展做 onAuthRequired（与注册浏览器同一方案），否则 Resin 返回 403
+    # 导致设备授权页打不开、OAuth 一直 pending 直到超时。
+    from urllib.parse import urlparse as _urlparse
+    _pu = _urlparse(proxy if "://" in (proxy or "") else f"http://{proxy}") if proxy else None
+    proxy_needs_auth = bool(_pu and _pu.username)
+    auth_ext = None
+    if proxy_needs_auth:
+        try:
+            from grok_register.app import build_proxy_auth_extension
+            auth_ext = build_proxy_auth_extension(proxy)
+        except Exception as e:  # noqa: BLE001
+            log(f"proxy auth extension build failed: {e}")
     last_err: BaseException | None = None
 
     for attempt in range(1, 5):
         opts = _build_mint_browser_options(headless=headless, log=log)
-        if chrome_proxy:
+        if auth_ext:
+            # 带认证代理：扩展内 chrome.proxy 已设代理 + onAuthRequired 回填凭证，
+            # 不再加 --proxy-server（否则与扩展冲突）。
+            try:
+                opts.add_extension(auth_ext)
+                log(f"browser proxy={proxy_log_label(proxy)} (via auth extension)")
+            except Exception as e:  # noqa: BLE001
+                log(f"proxy auth extension add failed: {e}")
+        elif chrome_proxy:
             try:
                 opts.set_argument(f"--proxy-server={chrome_proxy}")
             except Exception:
@@ -719,6 +755,18 @@ def approve_device_code(
             if snip:
                 log(f"visible: {snip}")
 
+        # Cloudflare 封禁页：当前 Resin 出口 IP 被 x.ai 拉黑，授权页整页 blocked，
+        # 状态机无从操作、只会空转到超时。这是确定性失败（换 IP 才能解），立即抛出
+        # 让上层换出口节点、重启浏览器重试，不浪费剩余的 timeout。
+        low_all = (text or "").lower()
+        if (
+            "you have been blocked" in low_all
+            or "unable to access" in low_all and "security service" in low_all
+            or "attention required" in low_all and "cloudflare" in low_all
+        ):
+            log("device page CF-BLOCKED（当前出口 IP 被封）— 需换节点重试")
+            raise BrowserConfirmError("cf_blocked")
+
         # Done page
         if "device/done" in url or "设备已授权" in text or "device authorized" in text.lower():
             log("device done page — waiting for token poll")
@@ -922,34 +970,6 @@ def mint_with_browser(
             f"proxy={proxy_log_label(resolved) or '(none)'}"
         )
 
-        if work_page is None:
-            own_browser, work_page, owned = acquire_mint_browser(
-                proxy=resolved or None,
-                headless=headless,
-                reuse=reuse_browser,
-                recycle_every=recycle_every,
-                log=log,
-            )
-            if owned:
-                # non-reuse path: track for finally close
-                pass
-
-        # Cookie inject before opening device URL (skip secondary login when possible)
-        if cookies:
-            n = inject_cookies(work_page, cookies, log=log)
-            log(f"cookie inject count={n}")
-            try:
-                url = _page_url(work_page)
-                if "accounts.x.ai" not in (url or ""):
-                    work_page.get("https://accounts.x.ai/")
-                    _sleep(0.4)
-                url = _page_url(work_page)
-                visible = _visible_text(work_page)
-                snip = _norm(visible)[:120]
-                log(f"post-inject session url={url[:120]} visible={snip}")
-            except Exception as e:
-                log(f"post-inject check: {e}")
-
         stop_event = threading.Event()
         token_box: dict[str, Any] = {}
         err_box: dict[str, BaseException] = {}
@@ -974,19 +994,65 @@ def mint_with_browser(
 
         t = threading.Thread(target=_poll, name="oauth-poll", daemon=True)
         t.start()
-        try:
-            approve_device_code(
-                work_page,
-                verification_uri_complete=sess.verification_uri_complete,
-                email=email,
-                password=password,
-                user_code=sess.user_code,
-                timeout_sec=browser_timeout_sec,
-                stop_event=stop_event,
-                log=log,
-            )
-        except BrowserConfirmError as e:
-            log(f"browser confirm warning: {e}")
+
+        def _inject_and_open(pg) -> None:
+            """在给定页面注入 cookie 并让授权页就绪（approve 内部会打开 device url）。"""
+            if cookies:
+                n = inject_cookies(pg, cookies, log=log)
+                log(f"cookie inject count={n}")
+                try:
+                    url = _page_url(pg)
+                    if "accounts.x.ai" not in (url or ""):
+                        pg.get("https://accounts.x.ai/")
+                        _sleep(0.4)
+                    log(f"post-inject session url={_page_url(pg)[:120]}")
+                except Exception as e:
+                    log(f"post-inject check: {e}")
+
+        # 授权：若浏览器命中的 Resin 出口 IP 被 CF 封（cf_blocked），换节点重启浏览器
+        # 重试。device_code 仍有效，poll 线程照常跑，只需换一个干净 IP 重开授权页。
+        # force_standalone 时才由本函数管浏览器生命周期，可安全重启；复用外部 page 时不重启。
+        cur_resolved = resolved
+        max_browser_tries = 3 if work_page is None else 1
+        for b_try in range(1, max_browser_tries + 1):
+            if stop_event.is_set():
+                break
+            if work_page is None:
+                own_browser, work_page, owned = acquire_mint_browser(
+                    proxy=cur_resolved or None,
+                    headless=headless,
+                    reuse=reuse_browser,
+                    recycle_every=recycle_every,
+                    log=log,
+                )
+            _inject_and_open(work_page)
+            try:
+                approve_device_code(
+                    work_page,
+                    verification_uri_complete=sess.verification_uri_complete,
+                    email=email,
+                    password=password,
+                    user_code=sess.user_code,
+                    timeout_sec=browser_timeout_sec,
+                    stop_event=stop_event,
+                    log=log,
+                )
+                break  # 正常返回（含 stop_event 触发）——授权流程走完
+            except BrowserConfirmError as e:
+                if "cf_blocked" in str(e) and b_try < max_browser_tries and not stop_event.is_set():
+                    from .oauth_device import _rotate_resin_node
+                    cur_resolved = _rotate_resin_node(cur_resolved) or cur_resolved
+                    log(f"CF 封禁，换出口节点重启 mint 浏览器（第 {b_try}/{max_browser_tries - 1} 次重试）")
+                    # 关掉被封 IP 的浏览器，下轮用新节点重开
+                    if own_browser is not None and owned:
+                        try:
+                            close_standalone(own_browser)
+                        except Exception:
+                            pass
+                    own_browser, owned, work_page = None, False, None
+                    continue
+                log(f"browser confirm warning: {e}")
+                break
 
         t.join(timeout=max(browser_timeout_sec, 60) + 30)
         if "token" in token_box:
