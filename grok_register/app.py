@@ -64,6 +64,7 @@ from curl_cffi import requests as curl_requests
 import requests as std_requests
 
 
+from grok_register import temp_mail_channels as tmc
 from grok_register.paths import PROJECT_ROOT, CONFIG_FILE as _CONFIG_PATH, CRASH_LOG_FILE as _CRASH_PATH, OUTPUT_DIR, TURNSTILE_DIR, TOKEN_JSON, ensure_output_dir
 CONFIG_FILE = str(_CONFIG_PATH)
 CRASH_LOG_FILE = str(_CRASH_PATH)
@@ -273,8 +274,113 @@ EXTENSION_PATH = os.path.abspath(
 DUCKMAIL_API_BASE = "https://api.duckmail.sbs"
 
 
+def render_proxy_template(proxy):
+    """把代理 URL 里的 {uuid} 占位符渲染成去横线的随机 UUID（参考 kirox
+    internal/proxy/runtime.go）。同一次渲染内所有 {uuid} 用同一个值，保证
+    Resin 这类粘性代理池把整轮请求锁定到同一出口 IP。无占位符则原样返回。"""
+    if not proxy or "{uuid}" not in proxy:
+        return proxy
+    import uuid as _uuid
+    session_id = _uuid.uuid4().hex  # 去横线的 32 位十六进制
+    return proxy.replace("{uuid}", session_id)
+
+
+def _parse_proxy_url(proxy):
+    """拆解代理 URL 为 (scheme, host, port, user, pass)。用于给浏览器扩展
+    喂代理配置与认证凭证。无 auth 时 user/pass 为空串。"""
+    from urllib.parse import urlparse
+    u = urlparse(proxy)
+    return (
+        u.scheme or "http",
+        u.hostname or "",
+        u.port or (443 if u.scheme == "https" else 80),
+        u.username or "",
+        u.password or "",
+    )
+
+
+import tempfile
+
+# 动态代理认证扩展的父目录：每起一次浏览器生成一个子目录，浏览器 quit 后即为死文件。
+# 生命周期完全被浏览器实例包住，进程重启后旧目录必是垃圾，故在注册启动时统一清理。
+PROXY_EXT_ROOT = os.path.join(tempfile.gettempdir(), "grok_reg_proxy_ext")
+
+
+def purge_proxy_auth_extensions():
+    """清空动态代理扩展父目录下的所有子目录。
+
+    必须在注册启动、尚无任何活跃浏览器时调用（否则会删掉正在使用的扩展）。
+    正常删除失败（个别目录被占用）忽略即可，不影响后续新建。
+    """
+    import shutil
+    try:
+        if not os.path.isdir(PROXY_EXT_ROOT):
+            return
+        for name in os.listdir(PROXY_EXT_ROOT):
+            path = os.path.join(PROXY_EXT_ROOT, name)
+            try:
+                shutil.rmtree(path, ignore_errors=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def build_proxy_auth_extension(proxy):
+    """为「带账号密码的代理」生成一个临时 MV2 扩展目录并返回其路径。
+
+    Chrome 的 --proxy-server 不支持在 URL 里带认证，DrissionPage 的 set_proxy
+    也明确不支持账密代理。这里照 DrissionPage 社区通行做法：用一个动态生成的
+    扩展，通过 chrome.proxy 固定代理，并在 onAuthRequired 里回填用户名/密码，
+    从而让注册浏览器也走 Resin 动态代理（换出口 IP，绕过本机 IP 被降权）。
+
+    proxy 已渲染过 {uuid}，所以本浏览器实例整轮锁定同一粘性出口。
+    无代理或无认证代理返回 None（无认证的用 set_proxy 即可，不必扩展）。
+    """
+    if not proxy:
+        return None
+    scheme, host, port, user, pwd = _parse_proxy_url(proxy)
+    if not host or not user:
+        return None  # 无认证代理交给 set_proxy 处理
+    import uuid as _uuid
+    ext_dir = os.path.join(PROXY_EXT_ROOT, _uuid.uuid4().hex[:12])
+    os.makedirs(ext_dir, exist_ok=True)
+    manifest = {
+        "manifest_version": 2,
+        "name": "Proxy Auth",
+        "version": "1.0.0",
+        "permissions": ["proxy", "webRequest", "webRequestBlocking",
+                        "<all_urls>", "tabs"],
+        "background": {"scripts": ["background.js"]},
+        "minimum_chrome_version": "76.0.0",
+    }
+    background = """
+var config = {
+  mode: "fixed_servers",
+  rules: {
+    singleProxy: { scheme: "%(scheme)s", host: "%(host)s", port: %(port)d },
+    bypassList: ["localhost"]
+  }
+};
+chrome.proxy.settings.set({value: config, scope: "regular"}, function(){});
+chrome.webRequest.onAuthRequired.addListener(
+  function(details) {
+    return {authCredentials: {username: "%(user)s", password: "%(pwd)s"}};
+  },
+  {urls: ["<all_urls>"]},
+  ["blocking"]
+);
+""" % {"scheme": "http" if scheme in ("http", "https") else scheme,
+       "host": host, "port": port, "user": user, "pwd": pwd}
+    with open(os.path.join(ext_dir, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f)
+    with open(os.path.join(ext_dir, "background.js"), "w", encoding="utf-8") as f:
+        f.write(background)
+    return ext_dir
+
+
 def get_proxies():
-    proxy = config.get("proxy", "")
+    proxy = render_proxy_template(config.get("proxy", ""))
     if proxy:
         return {"http": proxy, "https": proxy}
     return {}
@@ -636,6 +742,23 @@ def create_browser_options(*, unique_profile: bool = False, profile_tag: str = "
             options.add_extension(EXTENSION_PATH)
         except Exception:
             pass
+    # 让注册浏览器也走代理（换出口 IP）——本机直连 x.ai 会被 CF 降权白屏。
+    # 带账密的 Resin 代理用动态扩展做认证；无账密代理直接 set_proxy。
+    proxy = render_proxy_template(config.get("proxy", ""))
+    if proxy:
+        _, _, _, user, _ = _parse_proxy_url(proxy)
+        if user:
+            ext = build_proxy_auth_extension(proxy)
+            if ext:
+                try:
+                    options.add_extension(ext)
+                except Exception:
+                    pass
+        else:
+            try:
+                options.set_proxy(proxy)
+            except Exception:
+                pass
     return options
 
 
@@ -1096,6 +1219,16 @@ def get_email_provider():
 
 def get_email_and_token(api_key=None):
     provider = get_email_provider()
+    if tmc.is_channel(provider):
+        # 免配置临时邮箱渠道：建箱后把拉件所需的会话状态打包进 dev_token，
+        # 收码阶段（get_oai_code）据此重建同一渠道继续轮询。
+        # 关键：把「建箱时已渲染好的固定代理」也打包进去，让收码沿用同一出口 IP。
+        # inboxes 等渠道的匿名 session 绑定 IP，若收码换 IP 会导致 session 失效/拉件中断。
+        proxies = get_proxies()
+        channel = tmc.build_channel(provider, proxies=proxies)
+        address = channel.create()
+        safe_print(f"[*] 已创建 {provider} 邮箱: {address}")
+        return address, tmc.pack_state(provider, channel, proxies=proxies)
     if provider == "yyds":
         return yyds_get_email_and_token(api_key=api_key, jwt=get_yyds_jwt())
     if provider == "cloudflare":
@@ -1148,6 +1281,15 @@ def get_oai_code(
     resend_callback=None,
 ):
     provider = get_email_provider()
+    if tmc.is_channel(provider):
+        return channel_get_oai_code(
+            dev_token,
+            email,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            log_callback=log_callback,
+            cancel_callback=cancel_callback,
+        )
     if provider == "yyds":
         return yyds_get_oai_code(
             dev_token,
@@ -1196,6 +1338,46 @@ def extract_verification_code(text, subject=""):
         if match:
             return match.group(1)
     return None
+
+
+def channel_get_oai_code(
+    dev_token,
+    email,
+    timeout=180,
+    poll_interval=3,
+    log_callback=None,
+    cancel_callback=None,
+):
+    """免配置临时邮箱渠道的通用收码：从 dev_token 还原渠道实例，轮询
+    fetch_bodies()，用 Grok 专用正则提取 XXX-XXX 验证码。
+    代理沿用建箱时打包的固定出口（unpack_channel 优先用 state 里的 proxies），
+    保证与建箱同 IP；缺省才回退到 get_proxies()。"""
+    channel = tmc.unpack_channel(dev_token, fallback_proxies=get_proxies())
+    if channel is None:
+        raise Exception("渠道状态解析失败，dev_token 非渠道格式")
+    deadline = time.time() + timeout
+    last_wait_log = 0
+    while time.time() < deadline:
+        raise_if_cancelled(cancel_callback)
+        now = time.time()
+        if log_callback and now - last_wait_log >= 15:
+            log_callback(f"[Debug] {channel.name} 等待验证码，剩余 {int(deadline - now)}s")
+            last_wait_log = now
+        try:
+            bodies = channel.fetch_bodies()
+        except Exception as exc:
+            if log_callback:
+                log_callback(f"[Debug] {channel.name} 拉件失败: {exc}")
+            sleep_with_cancel(poll_interval, cancel_callback)
+            continue
+        for subject, text in bodies:
+            code = extract_verification_code(text or "", subject or "")
+            if code:
+                if log_callback:
+                    log_callback(f"[*] {channel.name} 从邮件中提取到验证码: {code}")
+                return code
+        sleep_with_cancel(poll_interval, cancel_callback)
+    raise Exception(f"{channel.name} 在 {timeout}s 内未收到验证码邮件")
 
 
 def duckmail_get_oai_code(
@@ -3194,7 +3376,7 @@ class GrokRegisterGUI:
 
         add_label(0, 0, "邮箱服务商:")
         self.email_provider_var = tk.StringVar(value=config.get("email_provider", "duckmail"))
-        self.email_provider_combo = tk_option_menu(config_frame, self.email_provider_var, ["duckmail", "yyds", "cloudflare"], width=12)
+        self.email_provider_combo = tk_option_menu(config_frame, self.email_provider_var, ["duckmail", "yyds", "cloudflare"] + tmc.CHANNEL_PROVIDERS, width=12)
         add_field(self.email_provider_combo, 0, 1, sticky=tk.W)
 
         add_label(0, 2, "注册数量:")
@@ -3434,6 +3616,7 @@ class GrokRegisterGUI:
 
     def run_registration(self, count):
         try:
+            purge_proxy_auth_extensions()  # 清理上次遗留的动态代理扩展目录
             start_browser(log_callback=self.log)
             self.log("[*] 浏览器已启动")
             i = 0
@@ -3745,6 +3928,7 @@ def cli_log(message):
 
 def run_registration_cli(count):
     controller = CliStopController()
+    purge_proxy_auth_extensions()  # 清理上次遗留的动态代理扩展目录
     success_count = 0
     fail_count = 0
     retry_count_for_slot = 0

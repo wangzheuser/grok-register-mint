@@ -40,3 +40,7 @@ docs/RUN_LOCAL.md
 Typora_Hook_Log.txt
 _batch*
 _tmp_*.py
+
+# Runtime artifacts (real credentials / tool workspaces)
+token.json
+.spec-workflow/

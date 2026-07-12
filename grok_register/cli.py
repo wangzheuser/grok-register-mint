@@ -568,6 +568,7 @@ def main() -> int:
     args = parser.parse_args()
 
     reg.load_config()
+    reg.purge_proxy_auth_extensions()  # 清理上次遗留的动态代理扩展目录（起线程前，无活跃浏览器）
     cfg0 = getattr(reg, "config", {}) or {}
     threads = max(1, min(args.threads, 10))
     fast = bool(args.fast) and not bool(args.no_fast)
